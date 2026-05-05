@@ -39,11 +39,16 @@ class ImportMdbCommand extends Command
         $this->info("Connecting to MDB: {$mdbPath}");
 
         try {
-            $dsn = "odbc:Driver={Microsoft Access Driver (*.mdb, *.accdb)};Dbq={$mdbPath};";
-            $this->pdo = new \PDO($dsn, '', '');
-            $this->pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
+            $this->buildOdbcDsn($mdbPath);
         } catch (\Throwable $e) {
             $this->error("Failed to connect to MDB: " . $e->getMessage());
+            if (strpos($e->getMessage(), 'could not find driver') !== false) {
+                $this->error("Hint: The 'pdo_odbc' or 'pdo_sqlite' extension might be missing or not configured correctly.");
+            }
+            $this->error("\n*** SOLUTIONS ***");
+            $this->error("Option 1: Install mdbtools or LibreOffice with mdb-export command");
+            $this->error("Option 2: Install Microsoft Access Database Engine (ODBC driver)");
+            $this->error("  Download: https://support.microsoft.com/en-us/download/details.aspx?id=13255");
             return self::FAILURE;
         }
 
@@ -75,6 +80,187 @@ class ImportMdbCommand extends Command
         $this->info('Import complete.');
 
         return self::SUCCESS;
+    }
+
+    /**
+     * Connect to MDB file using command-line mdb-export tool
+     * This avoids the need for ODBC driver installation
+     */
+    private function connectViaMdbExport(string $mdbPath): void
+    {
+        // Use a temporary file-based SQLite database
+        $sqliteDb = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'zkteco_mdb_' . uniqid() . '.sqlite';
+
+        $this->info("Converting MDB to SQLite: {$sqliteDb}");
+
+        try {
+            // Create SQLite database
+            $this->pdo = new \PDO('sqlite:' . $sqliteDb);
+            $this->pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
+
+            $tables = ['Machines', 'USERINFO', 'DEPARTMENTS', 'CHECKINOUT'];
+
+            foreach ($tables as $table) {
+                try {
+                    $this->extractTableViaMdbExport($mdbPath, $table);
+                    $this->info("  ✓ Extracted table: {$table}");
+                } catch (\Throwable $e) {
+                    $this->warn("  ✗ Table {$table} could not be extracted: " . $e->getMessage());
+                }
+            }
+        } finally {
+            // Register cleanup on shutdown
+            register_shutdown_function(function () use ($sqliteDb) {
+                if (file_exists($sqliteDb)) {
+                    @unlink($sqliteDb);
+                }
+            });
+        }
+    }
+
+    /**
+     * Extract table from MDB using mdb-export command
+     */
+    private function extractTableViaMdbExport(string $mdbPath, string $table): void
+    {
+        $cmd = $this->findMdbExportCommand();
+
+        if (!$cmd) {
+            throw new \Exception("mdb-export command not found. Install mdbtools or LibreOffice.");
+        }
+
+        // Use proper Windows path escaping
+        $mdbPath = escapeshellarg($mdbPath);
+        $table = escapeshellarg($table);
+
+        $command = "\"{$cmd}\" {$mdbPath} {$table}";
+        $output = shell_exec($command . ' 2>&1');
+
+        if (!$output || preg_match('/not recognized|not found|error|Error/i', $output)) {
+            throw new \Exception("Failed to export table: " . ($output ?: "No output from mdb-export"));
+        }
+
+        $this->importCsvIntoSqlite($table, $output);
+    }
+
+    /**
+     * Find mdb-export command in various locations
+     */
+    private function findMdbExportCommand(): ?string
+    {
+        $candidates = [
+            'mdb-export',
+            'mdb-export.exe',
+            'C:\\Program Files\\mdbtools\\mdb-export.exe',
+            'C:\\Program Files (x86)\\mdbtools\\mdb-export.exe',
+            'C:\\Program Files\\LibreOffice\\program\\mdb-export.exe',
+            'C:\\Program Files (x86)\\LibreOffice\\program\\mdb-export.exe',
+        ];
+
+        foreach ($candidates as $candidate) {
+            // Try to execute to see if it exists
+            $result = @shell_exec("where \"{$candidate}\" 2>nul || echo");
+            if (!empty(trim($result))) {
+                return $candidate;
+            }
+
+            // Direct file check
+            if (file_exists($candidate)) {
+                return $candidate;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Import CSV data into SQLite
+     */
+    private function importCsvIntoSqlite(string $table, string $csvData): void
+    {
+        $lines = array_filter(explode("\n", trim($csvData)), fn($l) => !empty(trim($l)));
+
+        if (empty($lines)) {
+            return;
+        }
+
+        $headerLine = array_shift($lines);
+        $headers = str_getcsv($headerLine);
+
+        if (empty($headers)) {
+            return;
+        }
+
+        // Sanitize table name and column names
+        $tableQuoted = $this->quoteIdentifier($table);
+        $columnsQuoted = array_map(fn($h) => $this->quoteIdentifier(trim($h)), $headers);
+        $columnDef = implode(' TEXT, ', $columnsQuoted) . ' TEXT';
+
+        // Create table
+        $this->pdo->exec("DROP TABLE IF EXISTS {$tableQuoted}");
+        $this->pdo->exec("CREATE TABLE {$tableQuoted} ({$columnDef})");
+
+        // Insert data
+        $placeholders = implode(', ', array_fill(0, count($headers), '?'));
+        $insertSql = "INSERT INTO {$tableQuoted} (" . implode(', ', $columnsQuoted) . ") VALUES ({$placeholders})";
+        $stmt = $this->pdo->prepare($insertSql);
+
+        foreach ($lines as $line) {
+            if (trim($line)) {
+                try {
+                    $values = str_getcsv($line);
+                    // Ensure we have the right number of values
+                    while (count($values) < count($headers)) {
+                        $values[] = null;
+                    }
+                    $values = array_slice($values, 0, count($headers));
+                    $stmt->execute($values);
+                } catch (\Throwable $e) {
+                    // Skip problematic lines
+                    continue;
+                }
+            }
+        }
+    }
+
+    /**
+     * Quote SQL identifier for safety
+     */
+    private function quoteIdentifier(string $identifier): string
+    {
+        return '"' . str_replace('"', '""', $identifier) . '"';
+    }
+
+    /**
+     * Alternative: Use ODBC if available, fallback to mdb-export
+     */
+    private function buildOdbcDsn(string $mdbPath): void
+    {
+        // Try multiple driver names (Windows may have different names installed)
+        $driverNames = [
+            'Microsoft Access Driver (*.mdb, *.accdb)',
+            'Microsoft Access Driver (*.mdb)',
+            'MS Access',
+            'Access Driver (*.mdb, *.accdb)',
+        ];
+
+        // Try to find which driver is actually installed
+        foreach ($driverNames as $driver) {
+            // Standard ODBC DSN uses single braces for driver name
+            $dsn = "odbc:Driver={{$driver}};Dbq={$mdbPath};";
+            try {
+                $this->info("  Trying driver: {$driver}");
+                $this->pdo = new \PDO($dsn, '', '');
+                $this->pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
+                return;
+            } catch (\Throwable $e) {
+                $this->warn("    Failed: " . $e->getMessage());
+                continue;
+            }
+        }
+
+        // Fallback: use mdb-export command line tool
+        $this->connectViaMdbExport($mdbPath);
     }
 
     private function resolveOrganization(): ?Organization
